@@ -1,21 +1,58 @@
 import React from 'react';
 import { useEffect, useState } from 'react';
 
-const API_URL = import.meta.env.VITE_API_URL;
+const API_URL = import.meta.env.DEV ? '' : (import.meta.env.VITE_API_URL || '');
+async function readApiJson(response) {
+  const type = response.headers.get('content-type') || '';
+  if (type.includes('application/json')) return response.json();
+  const body = await response.text();
+  if (response.status === 404 || /<!doctype html|<html/i.test(body)) {
+    throw new Error('This admin route is missing from the connected API. Run the updated local server or deploy the latest server code.');
+  }
+  throw new Error(`The API returned an unexpected response (${response.status}). Please try again.`);
+}
 
 const emptyProduct = {
   name: '',
   description: '',
   price: '',
   image: '',
+  images: '',
   sizes: '39, 40, 41, 42, 43, 44',
-  stock: '',
+  brand: '',
+  category: 'sneakers',
+  gender: 'unisex',
+  houseStock: {},
+  story: '',
+  occasions: [],
 };
+const OCCASIONS = [
+  ['sports', 'Sport & training'], ['official', 'Office & official'], ['casual', 'Everyday casual'],
+  ['party', 'Parties & weddings'], ['outdoor', 'Outdoor & rugged'], ['school', 'School'],
+];
+const CATEGORIES = [
+  ['sneakers', 'Sneakers'], ['sports', 'Running & sports'], ['casual', 'Casual'], ['formal', 'Formal & office'],
+  ['boots', 'Boots'], ['sandals', 'Sandals & slides'], ['heels', 'Heels'], ['loafers', 'Loafers'], ['flats', 'Flats'], ['school', 'School shoes'],
+];
+const GENDERS = [['men', 'Men'], ['women', 'Women'], ['kids', 'Kids'], ['unisex', 'Unisex']];
+const parseSizes = (text) => [...new Set(String(text).split(',').map((size) => Number(size.trim())).filter((size) => Number.isInteger(size) && size > 0))].sort((a, b) => a - b);
+const PAYMENT_CHIP = { unpaid: 'bg-neutral-100 text-neutral-700', pending: 'bg-amber-100 text-amber-800', paid: 'bg-emerald-100 text-emerald-800', failed: 'bg-red-100 text-red-700', refunded: 'bg-neutral-200 text-neutral-600' };
+const FULFILMENT_LABEL = { in_stock: 'Asili stock', awaiting_seller: 'Seller preparing', ready_for_pickup: 'Ready for pickup', collected: 'Collected', cancelled: 'Cancelled' };
+async function adminRequest(path, { method = 'GET', body } = {}) {
+  const token = sessionStorage.getItem('asili_admin_token');
+  const res = await fetch(`${API_URL}${path}`, { method, headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const data = await readApiJson(res);
+  if (!res.ok) throw new Error(data.message || 'Request failed.');
+  return data;
+}
 
 export default function AdminApp() {
   const [token, setToken] = React.useState(
     () => sessionStorage.getItem('asili_admin_token') || ''
   );
+  const [account, setAccount] = React.useState(() => {
+    try { return JSON.parse(sessionStorage.getItem('asili_admin_account')) || (sessionStorage.getItem('asili_admin_token') ? { role: 'admin', name: 'Administrator', permissions: ['*'] } : null); } catch { return null; }
+  });
 
   const [section, setSection] = React.useState('dashboard');
   const [products, setProducts] = React.useState([]);
@@ -37,26 +74,36 @@ export default function AdminApp() {
   const [showProductForm, setShowProductForm] = React.useState(false);
   const [orders, setOrders] = useState([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
+  const [staff, setStaff] = useState([]);
+  const [staffLoading, setStaffLoading] = useState(false);
+  const [staffMessage, setStaffMessage] = useState('');
+  const [staffError, setStaffError] = useState('');
+  const [staffEdits, setStaffEdits] = useState({});
+  const [temporaryPassword, setTemporaryPassword] = useState('');
+  const [staffForm, setStaffForm] = useState({ name: '', email: '', role: 'staff', department: 'operations', permissions: ['dashboard.read', 'orders.read'] });
+
+  const can = (permission) => account?.role === 'admin' || (account?.permissions || []).includes(permission);
 
   React.useEffect(() => {
     if (token) {
-      loadProducts();
+      if (!account || can('products.read')) loadProducts();
     }
-  }, [token]);
+  }, [token, account]);
 
   useEffect(() => {
-    if (section === 'dashboard') {
+    if (section === 'dashboard' && can('dashboard.read')) {
       loadDashboard();
     }
 
-    if (section === 'orders') {
+    if (section === 'orders' && can('orders.read')) {
       loadOrders();
     }
 
-    if (section === 'messages') {
+    if (section === 'messages' && can('messages.read')) {
       loadMessages();
     }
-  }, [section]);
+    if (section === 'staff' && can('staff.manage')) loadStaff();
+  }, [section, account]);
 
   async function login(e) {
     e.preventDefault();
@@ -64,7 +111,7 @@ export default function AdminApp() {
     setLoading(true);
 
     try {
-      const res = await fetch(`${API_URL}/api/admin/login`, {
+      let res = await fetch(`${API_URL}/api/admin/login`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -72,13 +119,25 @@ export default function AdminApp() {
         body: JSON.stringify(loginForm),
       });
 
-      const data = await res.json();
+      let data = await readApiJson(res);
+
+      if (res.status === 401) {
+        res = await fetch(`${API_URL}/api/auth/staff/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(loginForm),
+        });
+        data = await readApiJson(res);
+      }
 
       if (!res.ok) {
         throw new Error(data.message || 'Login failed.');
       }
 
       sessionStorage.setItem('asili_admin_token', data.token);
+      const nextAccount = data.account || { role: 'admin', name: 'Administrator', permissions: ['*'] };
+      sessionStorage.setItem('asili_admin_account', JSON.stringify(nextAccount));
+      setAccount(nextAccount);
       setToken(data.token);
 
       setLoginForm({
@@ -94,7 +153,9 @@ export default function AdminApp() {
 
   function logout() {
     sessionStorage.removeItem('asili_admin_token');
+    sessionStorage.removeItem('asili_admin_account');
     setToken('');
+    setAccount(null);
     setProducts([]);
     setSection('dashboard');
   }
@@ -145,8 +206,14 @@ export default function AdminApp() {
       description: product.description || '',
       price: product.price || '',
       image: product.image || '',
+      images: (product.images || []).join('\n'),
       sizes: (product.sizes || []).join(', '),
-      stock: product.stock ?? '',
+      brand: product.brand || '',
+      category: product.category || 'sneakers',
+      gender: product.gender || 'unisex',
+      houseStock: product.house_stock || {},
+      story: product.story || '',
+      occasions: product.occasions || [],
     });
 
     setShowProductForm(true);
@@ -167,18 +234,21 @@ export default function AdminApp() {
     setError('');
     setMessage('');
 
-    const sizes = productForm.sizes
-      .split(',')
-      .map((size) => Number(size.trim()))
-      .filter((size) => Number.isInteger(size));
+    const sizes = parseSizes(productForm.sizes);
 
     const payload = {
       name: productForm.name,
       description: productForm.description,
       price: Number(productForm.price),
       image: productForm.image,
+      images: productForm.images.split('\n').map((url) => url.trim()).filter(Boolean),
       sizes,
-      stock: Number(productForm.stock),
+      brand: productForm.brand,
+      category: productForm.category,
+      gender: productForm.gender,
+      houseStock: Object.fromEntries(sizes.map((size) => [size, Number(productForm.houseStock[size] || 0)])),
+      story: productForm.story,
+      occasions: productForm.occasions,
     };
 
     try {
@@ -261,6 +331,17 @@ export default function AdminApp() {
     } finally {
       setLoading(false);
     }
+  }
+
+  async function reviewProduct(product, status) {
+    const note = status === 'rejected' ? window.prompt(`Why is "${product.name}" being rejected? The seller will see this note.`, '') : '';
+    if (note === null) return;
+    setError(''); setMessage('');
+    try {
+      const data = await adminRequest(`/api/admin/products/${product.id}/review`, { method: 'PATCH', body: { status, note } });
+      setMessage(data.message);
+      await loadProducts();
+    } catch (err) { setError(err.message); }
   }
 
   async function loadOrders() {
@@ -357,6 +438,53 @@ export default function AdminApp() {
     }
   }
 
+  async function loadStaff() {
+    setStaffLoading(true); setStaffError('');
+    try {
+      const res = await fetch(`${API_URL}/api/admin/staff`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Could not load staff.');
+      setStaff(data.staff || []);
+      setStaffEdits(Object.fromEntries((data.staff || []).map((member) => [member.id, { role: member.role, department: member.department, permissions: member.permissions, isActive: member.isActive }])));
+    } catch (err) { setStaffError(err.message || 'Could not load staff.'); }
+    finally { setStaffLoading(false); }
+  }
+
+  async function createStaff(e) {
+    e.preventDefault(); setStaffError(''); setStaffMessage(''); setTemporaryPassword('');
+    try {
+      const res = await fetch(`${API_URL}/api/admin/staff`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(staffForm) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Could not create account.');
+      setTemporaryPassword(data.temporaryPassword);
+      setStaffMessage(`${data.staff.name} was added. Copy their temporary password now.`);
+      setStaffForm({ name: '', email: '', role: 'staff', department: account?.department || 'operations', permissions: ['dashboard.read', 'orders.read'] });
+      await loadStaff();
+    } catch (err) { setStaffError(err.message || 'Could not create account.'); }
+  }
+
+  async function saveStaff(id) {
+    setStaffError(''); setStaffMessage('');
+    try {
+      const res = await fetch(`${API_URL}/api/admin/staff/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify(staffEdits[id]) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Could not update staff access.');
+      setStaffMessage(`Access updated for ${data.staff.name}. Their previous sessions are now signed out.`);
+      await loadStaff();
+    } catch (err) { setStaffError(err.message || 'Could not update staff.'); }
+  }
+
+  async function resetStaffPassword(member) {
+    setStaffError(''); setStaffMessage(''); setTemporaryPassword('');
+    try {
+      const res = await fetch(`${API_URL}/api/admin/staff/${member.id}/reset-password`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || 'Could not reset password.');
+      setTemporaryPassword(data.temporaryPassword);
+      setStaffMessage(`Temporary password created for ${member.name}. Copy it now.`);
+    } catch (err) { setStaffError(err.message || 'Could not reset password.'); }
+  }
+
   if (!token) {
     return (
       <div className="min-h-screen bg-neutral-950 px-5 py-10 text-neutral-950">
@@ -368,11 +496,11 @@ export default function AdminApp() {
               </p>
 
               <h1 className="mt-3 text-3xl font-black tracking-tight">
-                Admin login
+                Team sign in
               </h1>
 
               <p className="mt-2 text-sm leading-6 text-neutral-500">
-                Sign in to manage products and your store.
+                Sign in to your Asili workspace. Admin and staff accounts use this page.
               </p>
             </div>
 
@@ -444,6 +572,10 @@ export default function AdminApp() {
     );
   }
 
+  if (account?.forcePasswordChange) {
+    return <ChangePasswordGate token={token} name={account.name} onDone={() => { sessionStorage.removeItem('asili_admin_token'); sessionStorage.removeItem('asili_admin_account'); setToken(''); setAccount(null); }} />;
+  }
+
   const totalStock = products.reduce(
     (total, product) => total + Number(product.stock),
     0
@@ -456,16 +588,16 @@ export default function AdminApp() {
   );
 
   return (
-    <div className="min-h-screen bg-[#f5f5f3] text-neutral-950">
-      <header className="sticky top-0 z-40 border-b border-neutral-200 bg-white/95 backdrop-blur">
+    <div className="ak-admin min-h-screen bg-[#f1f0e8] text-neutral-950">
+      <header className="ak-admin-header sticky top-0 z-40 border-b border-neutral-200 bg-white/95 backdrop-blur">
         <div className="mx-auto flex max-w-[1600px] items-center justify-between px-5 py-4 lg:px-8">
           <div>
             <p className="text-xl font-black tracking-tight">
-              Asili<span className="text-neutral-400">Kicks</span>
+              asili<span className="text-[#9aa58a]">kicks</span>
             </p>
 
             <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-neutral-400">
-              Admin dashboard
+              {account?.role === 'admin' ? 'Admin dashboard' : `${account?.role || 'Staff'} dashboard`}
             </p>
           </div>
 
@@ -488,67 +620,75 @@ export default function AdminApp() {
       </header>
 
       <div className="mx-auto flex max-w-[1600px]">
-        <aside className="hidden min-h-[calc(100vh-73px)] w-64 shrink-0 border-r border-neutral-200 bg-white p-5 lg:block">
+        <aside className="ak-admin-sidebar hidden min-h-[calc(100vh-73px)] w-64 shrink-0 border-r border-neutral-200 bg-white p-5 lg:block">
           <nav className="space-y-2">
-            <NavButton
+            {can('dashboard.read') && <NavButton
               active={section === 'dashboard'}
               onClick={() => setSection('dashboard')}
             >
               📊 Dashboard
-            </NavButton>
+            </NavButton>}
 
-            <NavButton
+            {can('products.read') && <NavButton
               active={section === 'products'}
               onClick={() => setSection('products')}
             >
               👟 Products
-            </NavButton>
+            </NavButton>}
 
-            <NavButton
+            {can('orders.read') && <NavButton
               active={section === 'orders'}
               onClick={() => setSection('orders')}
             >
               📦 Orders
-            </NavButton>
+            </NavButton>}
 
-            <NavButton
+            {can('messages.read') && <NavButton
               active={section === 'messages'}
               onClick={() => setSection('messages')}
             >
               💬 Messages
-            </NavButton>
+            </NavButton>}
+            {can('customers.read') && <NavButton active={section === 'customers'} onClick={() => setSection('customers')}>👥 Customers</NavButton>}
+            {can('sellers.manage') && <NavButton active={section === 'sellers'} onClick={() => setSection('sellers')}>🏪 Sellers</NavButton>}
+            {can('settings.manage') && <NavButton active={section === 'zones'} onClick={() => setSection('zones')}>🛵 Delivery zones</NavButton>}
+            {can('staff.manage') && <NavButton active={section === 'staff'} onClick={() => setSection('staff')}>🧑‍💼 Staff</NavButton>}
           </nav>
         </aside>
 
-        <main className="min-w-0 flex-1 p-5 sm:p-7 lg:p-10">
+        <main className="ak-admin-main min-w-0 flex-1 p-5 sm:p-7 lg:p-10">
           <div className="mb-6 flex gap-2 overflow-x-auto lg:hidden">
-            <MobileNav
+            {can('dashboard.read') && <MobileNav
               active={section === 'dashboard'}
               onClick={() => setSection('dashboard')}
             >
               Dashboard
-            </MobileNav>
+            </MobileNav>}
 
-            <MobileNav
+            {can('products.read') && <MobileNav
               active={section === 'products'}
               onClick={() => setSection('products')}
             >
               Products
-            </MobileNav>
+            </MobileNav>}
 
-            <MobileNav
+            {can('orders.read') && <MobileNav
               active={section === 'orders'}
               onClick={() => setSection('orders')}
             >
               Orders
-            </MobileNav>
+            </MobileNav>}
 
-            <MobileNav
+            {can('messages.read') && <MobileNav
               active={section === 'messages'}
               onClick={() => setSection('messages')}
             >
               Messages
-            </MobileNav>
+            </MobileNav>}
+            {can('customers.read') && <MobileNav active={section === 'customers'} onClick={() => setSection('customers')}>Customers</MobileNav>}
+            {can('sellers.manage') && <MobileNav active={section === 'sellers'} onClick={() => setSection('sellers')}>Sellers</MobileNav>}
+            {can('settings.manage') && <MobileNav active={section === 'zones'} onClick={() => setSection('zones')}>Delivery zones</MobileNav>}
+            {can('staff.manage') && <MobileNav active={section === 'staff'} onClick={() => setSection('staff')}>Staff</MobileNav>}
           </div>
 
           {error && (
@@ -584,6 +724,8 @@ export default function AdminApp() {
               onChange={setProductForm}
               onSubmit={saveProduct}
               onCancel={cancelProductForm}
+              canManage={can('products.manage')}
+              onReview={reviewProduct}
             />
           )}
 
@@ -592,6 +734,7 @@ export default function AdminApp() {
               orders={orders}
               loading={ordersLoading}
               onReload={loadOrders}
+              canManage={can('orders.manage')}
             />
           )}
 
@@ -602,6 +745,10 @@ export default function AdminApp() {
               onReload={loadMessages}
             />
           )}
+          {section === 'staff' && can('staff.manage') && <StaffSection account={account} staff={staff} loading={staffLoading} form={staffForm} setForm={setStaffForm} edits={staffEdits} setEdits={setStaffEdits} onCreate={createStaff} onSave={saveStaff} onReset={resetStaffPassword} onReload={loadStaff} message={staffMessage} error={staffError} temporaryPassword={temporaryPassword} />}
+          {section === 'customers' && can('customers.read') && <CustomersSection token={token} />}
+          {section === 'sellers' && can('sellers.manage') && <SellersSection />}
+          {section === 'zones' && can('settings.manage') && <ZonesSection />}
         </main>
       </div>
     </div>
@@ -795,6 +942,7 @@ function StatCard({ label, value, icon }) {
 function ProductsSection({
   products,
   loading,
+  canManage = true,
   showProductForm,
   productForm,
   editingId,
@@ -804,8 +952,10 @@ function ProductsSection({
   onChange,
   onSubmit,
   onCancel,
+  onReview,
 }) {
   const [uploadingImage, setUploadingImage] = React.useState(false);
+  const formSizes = parseSizes(productForm.sizes);
 
   async function onImageSelect(e) {
     const file = e.target.files?.[0];
@@ -881,19 +1031,19 @@ function ProductsSection({
           </h1>
 
           <p className="mt-3 text-neutral-500">
-            Add, edit, and manage the shoes available in your store.
+            Add and edit shoes, set Asili’s own stock per size, and review shoes proposed by sellers. When Asili runs out of a size, approved sellers’ stock is sold automatically.
           </p>
         </div>
 
-        <button
+        {canManage && <button
           onClick={onAdd}
           className="rounded-xl bg-neutral-950 px-5 py-3.5 text-sm font-bold text-white transition hover:bg-neutral-800"
         >
           + Add product
-        </button>
+        </button>}
       </div>
 
-      {showProductForm && (
+      {canManage && showProductForm && (
         <form
           onSubmit={onSubmit}
           className="mb-8 rounded-3xl border border-neutral-200 bg-white p-6 shadow-sm sm:p-8"
@@ -941,6 +1091,26 @@ function ProductsSection({
               required
             />
 
+            <Field
+              label="Brand"
+              value={productForm.brand}
+              onChange={(value) => onChange({ ...productForm, brand: value })}
+              placeholder="Nike, Bata, Clarks…"
+            />
+
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-sm font-bold">Type of shoe
+                <select value={productForm.category} onChange={(e) => onChange({ ...productForm, category: e.target.value })} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-3.5 font-normal outline-none">
+                  {CATEGORIES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
+              <label className="block text-sm font-bold">For
+                <select value={productForm.gender} onChange={(e) => onChange({ ...productForm, gender: e.target.value })} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-3 py-3.5 font-normal outline-none">
+                  {GENDERS.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
+            </div>
+
             <div className="sm:col-span-2">
               <label className="mb-2 block text-sm font-bold">
                 Description
@@ -958,6 +1128,32 @@ function ProductsSection({
                 placeholder="Comfortable everyday sneaker."
                 className="w-full resize-none rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3.5 outline-none focus:border-neutral-900 focus:bg-white focus:ring-2 focus:ring-neutral-900/10"
               />
+            </div>
+
+            <div className="sm:col-span-2">
+              <p className="text-sm font-bold">Made for</p>
+              <p className="mt-1 text-xs text-neutral-400">Buyers shop by these. Tick every occasion the shoe suits.</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                {OCCASIONS.map(([id, label]) => (
+                  <label key={id} className={`flex cursor-pointer items-center gap-2 rounded-full border px-3 py-2 text-xs font-bold ${productForm.occasions.includes(id) ? 'border-neutral-900 bg-neutral-900 text-white' : 'border-neutral-200 bg-neutral-50'}`}>
+                    <input type="checkbox" className="sr-only" checked={productForm.occasions.includes(id)} onChange={() => onChange({ ...productForm, occasions: productForm.occasions.includes(id) ? productForm.occasions.filter((item) => item !== id) : [...productForm.occasions, id] })}/>
+                    {label}
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="mb-2 block text-sm font-bold">The story behind this shoe</label>
+              <textarea
+                value={productForm.story}
+                onChange={(e) => onChange({ ...productForm, story: e.target.value })}
+                rows="5"
+                maxLength="3000"
+                placeholder="Where the design comes from, who it was made for, what inspired it, how it feels on a long day. Shoes with a story appear in the Shoe stories section of the store."
+                className="w-full resize-y rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3.5 text-sm leading-6 outline-none focus:border-neutral-900 focus:bg-white focus:ring-2 focus:ring-neutral-900/10"
+              />
+              <p className="mt-1 text-xs text-neutral-400">{productForm.story.length}/3000 characters</p>
             </div>
 
             <div className="sm:col-span-2">
@@ -1001,6 +1197,22 @@ function ProductsSection({
               </div>
             </div>
 
+            <div className="sm:col-span-2">
+              <label className="mb-2 block text-sm font-bold">
+                More shoe photos (optional)
+              </label>
+              <textarea
+                value={productForm.images}
+                onChange={(e) => onChange({ ...productForm, images: e.target.value })}
+                rows="3"
+                placeholder="Paste one image URL per line"
+                className="w-full resize-y rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3.5 text-sm outline-none focus:border-neutral-900 focus:bg-white focus:ring-2 focus:ring-neutral-900/10"
+              />
+              <p className="mt-2 text-xs text-neutral-400">
+                Add extra angles or detail photos. The uploaded product image remains the cover photo.
+              </p>
+            </div>
+
             <Field
               label="Sizes"
               value={productForm.sizes}
@@ -1011,17 +1223,19 @@ function ProductsSection({
               required
             />
 
-            <Field
-              label="Stock"
-              type="number"
-              min="0"
-              value={productForm.stock}
-              onChange={(value) =>
-                onChange({ ...productForm, stock: value })
-              }
-              placeholder="50"
-              required
-            />
+            <div className="sm:col-span-2">
+              <p className="text-sm font-bold">Asili Kicks’ own stock per size</p>
+              <p className="mt-1 text-xs text-neutral-400">Pairs Asili holds itself. These are sold first; sellers’ pairs are used when a size runs out here.</p>
+              <div className="mt-3 grid grid-cols-3 gap-2 sm:grid-cols-6 lg:grid-cols-9">
+                {formSizes.map((size) => (
+                  <label key={size} className="rounded-xl bg-neutral-50 p-2 text-center text-xs font-bold">
+                    {size}
+                    <input type="number" min="0" step="1" value={productForm.houseStock[size] ?? ''} onChange={(e) => onChange({ ...productForm, houseStock: { ...productForm.houseStock, [size]: e.target.value } })} placeholder="0" className="mt-1 w-full rounded-lg border border-neutral-200 bg-white px-2 py-2 text-center text-sm"/>
+                  </label>
+                ))}
+                {formSizes.length === 0 && <p className="col-span-full text-xs text-neutral-400">Enter sizes above first.</p>}
+              </div>
+            </div>
           </div>
 
           <button
@@ -1083,18 +1297,25 @@ function ProductsSection({
                         ? `${product.stock} in stock`
                         : 'Out of stock'}
                     </span>
+                    {product.status !== 'active' && <span className={`rounded-full px-3 py-1 text-xs font-bold ${product.status === 'pending' ? 'bg-amber-100 text-amber-800' : 'bg-neutral-200 text-neutral-600'}`}>{product.status === 'pending' ? 'Awaiting review' : product.status === 'hidden' ? 'Hidden from store' : 'Rejected'}</span>}
                   </div>
 
                   <p className="mt-1 text-sm text-neutral-500">
-                    KSh {Number(product.price).toLocaleString()}
+                    KSh {Number(product.price).toLocaleString()} · {[product.brand, CATEGORIES.find(([id]) => id === product.category)?.[1], product.gender].filter(Boolean).join(' · ')}{product.occasions?.length ? ` · Made for ${product.occasions.map((id) => OCCASIONS.find(([key]) => key === id)?.[1] || id).join(', ')}` : ''}{product.story ? ' · Has a story' : ''}
                   </p>
 
                   <p className="mt-2 text-xs text-neutral-400">
-                    Sizes: {(product.sizes || []).join(', ')}
+                    Sizes: {(product.sizes || []).join(', ')} · Asili {Object.values(product.house_stock || {}).reduce((total, value) => total + Number(value), 0)} pairs · Sellers {product.seller_stock_total} pairs{product.seller_count ? ` (${product.seller_count} ${product.seller_count === 1 ? 'seller' : 'sellers'})` : ''}{product.submitted_by ? ` · Proposed by ${product.submitted_by}` : ''}
                   </p>
                 </div>
 
-                <div className="flex gap-2">
+                {canManage && <div className="flex flex-wrap gap-2">
+                  {product.status === 'pending' && <>
+                    <button onClick={() => onReview(product, 'active')} className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700">Approve</button>
+                    <button onClick={() => onReview(product, 'rejected')} className="rounded-xl border border-red-200 px-4 py-2.5 text-sm font-bold text-red-600 hover:bg-red-50">Reject</button>
+                  </>}
+                  {product.status === 'active' && <button onClick={() => onReview(product, 'hidden')} className="rounded-xl border border-neutral-200 px-4 py-2.5 text-sm font-bold text-neutral-600 hover:bg-neutral-50">Hide</button>}
+                  {['hidden', 'rejected'].includes(product.status) && <button onClick={() => onReview(product, 'active')} className="rounded-xl border border-neutral-200 px-4 py-2.5 text-sm font-bold text-neutral-600 hover:bg-neutral-50">Make live</button>}
                   <button
                     onClick={() => onEdit(product)}
                     className="rounded-xl border border-neutral-200 px-4 py-2.5 text-sm font-bold hover:bg-neutral-50"
@@ -1108,7 +1329,7 @@ function ProductsSection({
                   >
                     Delete
                   </button>
-                </div>
+                </div>}
               </div>
             </div>
           ))}
@@ -1184,7 +1405,7 @@ function EmptySection({ icon, title, text }) {
   );
 }
 
-function OrdersSection({ orders, loading, onReload }) {
+function OrdersSection({ orders, loading, onReload, canManage = true }) {
   const [expandedOrder, setExpandedOrder] = useState(null);
   const [updatingOrder, setUpdatingOrder] = useState(null);
 
@@ -1226,6 +1447,13 @@ function OrdersSection({ orders, loading, onReload }) {
     } finally {
       setUpdatingOrder(null);
     }
+  }
+
+  async function markCollected(item) {
+    try {
+      await adminRequest(`/api/admin/order-items/${item.id}/fulfilment`, { method: 'PATCH', body: { status: 'collected' } });
+      await onReload();
+    } catch (err) { window.alert(err.message); }
   }
 
   if (loading) {
@@ -1358,6 +1586,12 @@ function OrdersSection({ orders, loading, onReload }) {
                       {order.status}
                     </span>
 
+                    <span className={`rounded-full px-3 py-1 text-xs font-bold ${PAYMENT_CHIP[order.payment_status] || ''}`}>
+                      {order.payment_method === 'mpesa' ? 'M-Pesa' : 'Pay on delivery'} · {order.payment_status}
+                    </span>
+
+                    {order.items.some((item) => ['awaiting_seller', 'ready_for_pickup'].includes(item.fulfilment_status)) && order.status !== 'cancelled' && <span className="rounded-full bg-orange-100 px-3 py-1 text-xs font-bold text-orange-800">Collect from seller</span>}
+
                     <span className="text-neutral-400">
                       {isExpanded ? '▲' : '▼'}
                     </span>
@@ -1367,20 +1601,20 @@ function OrdersSection({ orders, loading, onReload }) {
 
               {isExpanded && (
                 <div className="border-t border-neutral-200 bg-neutral-50 p-5 sm:p-6">
-                  <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-neutral-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+                  {canManage && <div className="mb-6 flex flex-col gap-3 rounded-2xl border border-neutral-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
                   <div>
                     <p className="font-black text-neutral-900">
                       Order status
                     </p>
 
                     <p className="mt-1 text-xs text-neutral-500">
-                      Update the current status of this order.
+                      Collect pairs from sellers before marking shipped. Cancelling returns every pair to the stock it came from.
                     </p>
                   </div>
 
                   <select
                     value={order.status}
-                    disabled={updatingOrder === order.id}
+                    disabled={updatingOrder === order.id || order.status === 'cancelled'}
                     onChange={(e) =>
                       updateOrderStatus(order.id, e.target.value)
                     }
@@ -1392,7 +1626,7 @@ function OrdersSection({ orders, loading, onReload }) {
                     <option value="delivered">Delivered</option>
                     <option value="cancelled">Cancelled</option>
                   </select>
-                </div>
+                </div>}
                   <div className="grid gap-6 lg:grid-cols-2">
                     <div>
                       <h3 className="font-black text-neutral-900">
@@ -1427,6 +1661,10 @@ function OrdersSection({ orders, loading, onReload }) {
                           </span>{' '}
                           {order.address}
                         </p>
+
+                        <p><span className="font-semibold">Delivery area:</span> {order.delivery_zone_name || 'Not recorded'}</p>
+                        <p><span className="font-semibold">Payment:</span> {order.payment_method === 'mpesa' ? 'M-Pesa' : 'Pay on delivery'} · {order.payment_status}{order.mpesa_receipt ? ` · Ref ${order.mpesa_receipt}` : ''}</p>
+                        {order.status === 'cancelled' && order.payment_status === 'paid' && <p className="rounded-lg bg-red-50 p-2 font-semibold text-red-700">This cancelled order was paid. Refund the buyer.</p>}
                       </div>
                     </div>
 
@@ -1450,6 +1688,15 @@ function OrdersSection({ orders, loading, onReload }) {
                                 <p className="mt-1 text-sm text-neutral-500">
                                   Size {item.size} · Qty {item.quantity}
                                 </p>
+
+                                <p className="mt-1 text-xs text-neutral-500">
+                                  {item.seller_is_house ? 'From Asili stock' : <>From <b>{item.seller_name}</b>{item.seller_phone ? ` · ${item.seller_phone}` : ''}{item.seller_pickup ? ` · Pickup: ${item.seller_pickup}` : ''} · Pays seller KSh {Number(item.seller_price || 0).toLocaleString()}/pair</>}
+                                </p>
+
+                                {!item.seller_is_house && <div className="mt-2 flex flex-wrap items-center gap-2">
+                                  <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-bold">{FULFILMENT_LABEL[item.fulfilment_status] || item.fulfilment_status}</span>
+                                  {canManage && order.status !== 'cancelled' && ['awaiting_seller', 'ready_for_pickup'].includes(item.fulfilment_status) && <button type="button" onClick={() => markCollected(item)} className="rounded-lg bg-neutral-950 px-3 py-1.5 text-xs font-bold text-white">Mark collected</button>}
+                                </div>}
                               </div>
 
                               <p className="font-bold text-neutral-900">
@@ -1464,7 +1711,16 @@ function OrdersSection({ orders, loading, onReload }) {
                         ))}
                       </div>
 
-                      <div className="mt-4 flex justify-between border-t border-neutral-200 pt-4">
+                      <div className="mt-4 flex justify-between border-t border-neutral-200 pt-4 text-sm text-neutral-600">
+                        <span>Shoes</span>
+                        <span>KSh {Number(order.subtotal ?? order.total).toLocaleString()}</span>
+                      </div>
+                      <div className="mt-1 flex justify-between text-sm text-neutral-600">
+                        <span>Delivery</span>
+                        <span>KSh {Number(order.delivery_fee || 0).toLocaleString()}</span>
+                      </div>
+
+                      <div className="mt-2 flex justify-between border-t border-neutral-200 pt-3">
                         <span className="font-black">
                           Total
                         </span>
@@ -1657,6 +1913,15 @@ function DashboardSection({ dashboard, loading, onReload }) {
         />
       </div>
 
+      <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <DashboardCard icon="🏪" label="Active sellers" value={stats.activeSellers ?? 0} />
+        <DashboardCard icon="📝" label="Seller applications" value={stats.pendingSellers ?? 0} />
+        <DashboardCard icon="🔎" label="Shoes awaiting review" value={stats.pendingProducts ?? 0} />
+        <DashboardCard icon="🛵" label="Pairs to collect from sellers" value={stats.pairsToCollect ?? 0} />
+      </div>
+
+      {stats.paidCancelledOrders > 0 && <div className="mt-4 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-700">{stats.paidCancelledOrders} cancelled {stats.paidCancelledOrders === 1 ? 'order was' : 'orders were'} paid by M-Pesa. Check Orders and refund the buyer.</div>}
+
       <div className="mt-4 rounded-3xl border border-neutral-200 bg-white p-6 shadow-sm">
         <p className="text-sm font-bold text-neutral-500">
           Total Sales
@@ -1731,7 +1996,7 @@ function DashboardSection({ dashboard, loading, onReload }) {
 
 function DashboardCard({ icon, label, value }) {
   return (
-    <div className="rounded-3xl border border-neutral-200 bg-white p-6 shadow-sm">
+    <div className="ak-admin-stat rounded-3xl border border-neutral-200 bg-white p-6 shadow-sm">
       <div className="text-3xl">{icon}</div>
 
       <p className="mt-5 text-sm font-bold text-neutral-500">
@@ -1743,4 +2008,198 @@ function DashboardCard({ icon, label, value }) {
       </p>
     </div>
   );
+}
+
+const STAFF_PERMISSIONS = [
+  ['dashboard.read', 'View dashboard'],
+  ['products.read', 'View products'],
+  ['products.manage', 'Manage products'],
+  ['orders.read', 'View orders'],
+  ['orders.manage', 'Update order status'],
+  ['messages.read', 'View customer messages'],
+  ['customers.read', 'View customer records'],
+  ['staff.manage', 'Manage department staff'],
+  ['sellers.manage', 'Approve & manage sellers'],
+  ['settings.manage', 'Edit delivery zones & fees'],
+];
+const STAFF_DEPARTMENTS = ['operations', 'catalog', 'fulfilment', 'customer-care', 'marketing'];
+
+function StaffSection({ account, staff, loading, form, setForm, edits, setEdits, onCreate, onSave, onReset, onReload, message, error, temporaryPassword }) {
+  const admin = account?.role === 'admin';
+  const managerDefaults = {
+    operations: ['dashboard.read', 'products.read', 'products.manage', 'orders.read', 'orders.manage', 'messages.read', 'customers.read', 'staff.manage', 'sellers.manage', 'settings.manage'],
+    catalog: ['dashboard.read', 'products.read', 'products.manage', 'sellers.manage', 'staff.manage'],
+    fulfilment: ['dashboard.read', 'orders.read', 'orders.manage', 'staff.manage'],
+    'customer-care': ['dashboard.read', 'orders.read', 'messages.read', 'customers.read', 'staff.manage'],
+    marketing: ['dashboard.read', 'products.read', 'customers.read', 'staff.manage'],
+  };
+  const changeDepartment = (department) => setForm((current) => ({ ...current, department, ...(current.role === 'manager' ? { permissions: managerDefaults[department] } : {}) }));
+  const changeRole = (role) => setForm((current) => ({ ...current, role, permissions: role === 'manager' ? managerDefaults[current.department] : ['dashboard.read', 'orders.read'] }));
+  const toggleFormPermission = (permission) => setForm((current) => ({ ...current, permissions: current.permissions.includes(permission) ? current.permissions.filter((item) => item !== permission) : [...current.permissions, permission] }));
+  const toggleEditPermission = (id, permission) => setEdits((current) => ({ ...current, [id]: { ...current[id], permissions: current[id].permissions.includes(permission) ? current[id].permissions.filter((item) => item !== permission) : [...current[id].permissions, permission] } }));
+  return <section>
+    <div className="mb-8 flex flex-wrap items-end justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[0.25em] text-neutral-500">People & access</p><h1 className="mt-2 text-4xl font-black tracking-tight">Staff accounts</h1><p className="mt-3 text-neutral-500">Add team members, assign department roles, and control what each account can access.</p></div><button onClick={onReload} className="rounded-xl border border-neutral-200 bg-white px-4 py-3 text-sm font-bold">Refresh team</button></div>
+    {message && <div className="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-semibold text-emerald-800">{message}</div>}
+    {temporaryPassword && <div className="mb-6 rounded-2xl border border-amber-300 bg-amber-50 p-5"><p className="text-sm font-bold text-amber-900">Temporary password — copy and share it securely now</p><code className="mt-3 block select-all break-all rounded-lg bg-white p-3 text-sm">{temporaryPassword}</code><p className="mt-2 text-xs text-amber-800">It is shown only this time. The team member must change it at their first sign in.</p></div>}
+    {error && <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-700">{error}</div>}
+    <form onSubmit={onCreate} className="mb-8 rounded-3xl border border-neutral-200 bg-white p-6 shadow-sm sm:p-8">
+      <div className="mb-5"><p className="text-xs font-bold uppercase tracking-wider text-neutral-400">New account</p><h2 className="mt-1 text-xl font-black">Add a team member</h2></div>
+      <div className="grid gap-4 sm:grid-cols-2"><label className="text-sm font-bold">Full name<input required minLength="2" maxLength="160" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 font-normal" placeholder="Team member name"/></label><label className="text-sm font-bold">Email<input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 font-normal" placeholder="name@asilikicks.com"/></label>
+        {admin && <label className="text-sm font-bold">Role<select value={form.role} onChange={(e) => changeRole(e.target.value)} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 font-normal"><option value="staff">Staff</option><option value="manager">Manager (2 positions)</option></select></label>}
+        <label className="text-sm font-bold">Department<select value={form.department} disabled={!admin} onChange={(e) => changeDepartment(e.target.value)} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3 font-normal">{STAFF_DEPARTMENTS.map((department) => <option key={department} value={department}>{department.replace('-', ' ')}</option>)}</select></label>
+      </div>
+      <div className="mt-6"><p className="text-sm font-bold">Permissions</p><p className="mt-1 text-xs text-neutral-500">Access is checked on the server for every request.</p><div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{STAFF_PERMISSIONS.map(([permission, label]) => <label key={permission} className="flex items-center gap-2 rounded-xl bg-neutral-50 px-3 py-2 text-xs font-medium"><input type="checkbox" checked={form.permissions.includes(permission)} onChange={() => toggleFormPermission(permission)}/>{label}</label>)}</div></div>
+      <button className="mt-6 rounded-xl bg-neutral-950 px-5 py-3 text-sm font-bold text-white">Create account</button>
+    </form>
+    <div className="space-y-4"><div className="flex items-center justify-between"><h2 className="text-xl font-black">Team access</h2><span className="text-xs text-neutral-500">{staff.length} accounts</span></div>
+      {loading && <p className="rounded-2xl bg-white p-8 text-center text-sm text-neutral-500">Loading team…</p>}
+      {!loading && staff.map((member) => { const edit = edits[member.id] || { role: member.role, department: member.department, permissions: member.permissions || [], isActive: member.isActive }; return <article key={member.id} className="rounded-2xl border border-neutral-200 bg-white p-5 shadow-sm"><div className="flex flex-wrap items-start justify-between gap-4"><div><h3 className="font-black">{member.name}</h3><p className="mt-1 text-sm text-neutral-500">{member.email}</p><p className="mt-1 text-xs capitalize text-neutral-400">{member.role} · {member.department.replace('-', ' ')}</p></div><div className="flex gap-2"><button onClick={() => onReset(member)} className="rounded-lg border border-neutral-200 px-3 py-2 text-xs font-bold">Reset password</button><button onClick={() => onSave(member.id)} className="rounded-lg bg-neutral-950 px-3 py-2 text-xs font-bold text-white">Save access</button></div></div>
+        <div className="mt-4 grid gap-3 sm:grid-cols-3"><label className="text-xs font-bold">Role<select disabled={!admin} value={edit.role} onChange={(e) => setEdits({ ...edits, [member.id]: { ...edit, role: e.target.value } })} className="mt-1 block w-full rounded-lg border border-neutral-200 bg-white px-3 py-2 text-xs"><option value="staff">Staff</option><option value="manager">Manager</option></select></label><label className="text-xs font-bold">Department<select disabled={!admin} value={edit.department} onChange={(e) => setEdits({ ...edits, [member.id]: { ...edit, department: e.target.value } })} className="mt-1 block w-full rounded-lg border border-neutral-200 bg-white px-3 py-2 text-xs">{STAFF_DEPARTMENTS.map((department) => <option key={department} value={department}>{department.replace('-', ' ')}</option>)}</select></label><label className="flex items-center gap-2 pt-5 text-xs font-bold"><input type="checkbox" checked={edit.isActive} onChange={(e) => setEdits({ ...edits, [member.id]: { ...edit, isActive: e.target.checked } })}/> Account active</label></div>
+        <details className="mt-4"><summary className="cursor-pointer text-xs font-bold text-neutral-600">Permissions ({edit.permissions.length})</summary><div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{STAFF_PERMISSIONS.map(([permission, label]) => <label key={permission} className="flex items-center gap-2 rounded-lg bg-neutral-50 px-3 py-2 text-xs"><input type="checkbox" checked={edit.permissions.includes(permission)} onChange={() => toggleEditPermission(member.id, permission)}/>{label}</label>)}</div></details>
+      </article>; })}
+      {!loading && staff.length === 0 && <p className="rounded-2xl border border-dashed border-neutral-300 bg-white p-8 text-center text-sm text-neutral-500">No staff accounts have been added.</p>}
+    </div>
+  </section>;
+}
+
+function CustomersSection({ token }) {
+  const [customers, setCustomers] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selected, setSelected] = useState(null);
+  const [record, setRecord] = useState(null);
+  useEffect(() => {
+    fetch(`${API_URL}/api/admin/customers?limit=100`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(async (res) => { const data = await res.json(); if (!res.ok) throw new Error(data.message || 'Could not load customers.'); return data; })
+      .then((data) => setCustomers(data.customers || []))
+      .catch((err) => setError(err.message))
+      .finally(() => setLoading(false));
+  }, [token]);
+  async function showCustomer(customer) {
+    setSelected(customer.id); setRecord(null);
+    try { const res = await fetch(`${API_URL}/api/admin/customers/${customer.id}`, { headers: { Authorization: `Bearer ${token}` } }); const data = await res.json(); if (!res.ok) throw new Error(data.message); setRecord(data); }
+    catch (err) { setError(err.message || 'Could not load customer activity.'); }
+  }
+  return <section><p className="text-xs font-bold uppercase tracking-[0.25em] text-neutral-500">Relationships</p><h1 className="mt-2 text-4xl font-black tracking-tight">Customers</h1><p className="mt-3 text-neutral-500">Registered buyers, their order history, and product views.</p>{error && <p className="mt-5 rounded-xl bg-red-50 p-4 text-sm text-red-700">{error}</p>}{loading ? <p className="mt-8 rounded-2xl bg-white p-8 text-center text-sm text-neutral-500">Loading customer records…</p> : <div className="mt-7 space-y-3">{customers.map((customer) => <article key={customer.id} className="rounded-2xl border border-neutral-200 bg-white p-5"><button onClick={() => showCustomer(customer)} className="flex w-full flex-wrap items-center justify-between gap-4 text-left"><div><b className="text-sm">{customer.full_name}</b><p className="mt-1 text-xs text-neutral-500">{customer.email} {customer.phone ? `· ${customer.phone}` : ''}</p></div><div className="flex gap-5 text-right text-xs"><span><b className="block">{customer.order_count}</b>orders</span><span><b className="block">{customer.view_count}</b>views</span><span><b className="block">KSh {Number(customer.lifetime_value).toLocaleString()}</b>lifetime spend</span></div></button>{selected === customer.id && record && <div className="mt-5 grid gap-6 border-t border-neutral-100 pt-5 md:grid-cols-2"><div><h3 className="font-bold">Recent orders</h3>{record.orders.length ? record.orders.slice(0, 5).map((order) => <p key={order.id} className="mt-2 text-xs text-neutral-600">#{order.id} · {order.status} · KSh {Number(order.total).toLocaleString()}</p>) : <p className="mt-2 text-xs text-neutral-400">No registered orders yet.</p>}</div><div><h3 className="font-bold">Recently viewed shoes</h3>{record.recentlyViewed.length ? record.recentlyViewed.slice(0, 8).map((view) => <p key={view.product_id} className="mt-2 text-xs text-neutral-600">{view.name} · {new Date(view.viewed_at).toLocaleDateString()}</p>) : <p className="mt-2 text-xs text-neutral-400">No recorded shoe views yet.</p>}</div></div>}</article>)}{customers.length === 0 && <p className="rounded-2xl bg-white p-8 text-center text-sm text-neutral-500">Customer accounts appear here after registration.</p>}</div>}</section>;
+}
+
+const SELLER_CHIP = { pending: 'bg-amber-100 text-amber-800', approved: 'bg-emerald-100 text-emerald-800', suspended: 'bg-red-100 text-red-700', rejected: 'bg-neutral-200 text-neutral-600' };
+
+function SellersSection() {
+  const [sellers, setSellers] = useState(null);
+  const [filter, setFilter] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [openId, setOpenId] = useState(null);
+  const [stock, setStock] = useState({});
+  const load = React.useCallback(() => adminRequest(`/api/admin/sellers${filter ? `?status=${filter}` : ''}`).then((data) => setSellers(data.sellers)).catch((err) => setError(err.message)), [filter]);
+  useEffect(() => { load(); }, [load]);
+  async function act(seller, body, confirmText) {
+    if (confirmText && !window.confirm(confirmText)) return;
+    setError(''); setNotice('');
+    try { const data = await adminRequest(`/api/admin/sellers/${seller.id}`, { method: 'PATCH', body }); setNotice(data.message); load(); }
+    catch (err) { setError(err.message); }
+  }
+  async function payout(seller) {
+    const reference = window.prompt(`Record a payout of KSh ${Number(seller.payout_due).toLocaleString()} to ${seller.business_name} (M-Pesa ${seller.mpesa_number || 'number not set'}). Enter the M-Pesa transaction code:`, '');
+    if (reference === null) return;
+    try { const data = await adminRequest(`/api/admin/sellers/${seller.id}/payouts`, { method: 'POST', body: { reference } }); setNotice(data.message); load(); }
+    catch (err) { setError(err.message); }
+  }
+  async function toggle(seller) {
+    if (openId === seller.id) return setOpenId(null);
+    setOpenId(seller.id);
+    try { const data = await adminRequest(`/api/admin/sellers/${seller.id}/stock`); setStock((current) => ({ ...current, [seller.id]: data.stock })); }
+    catch (err) { setError(err.message); }
+  }
+  return <section>
+    <div className="mb-6 flex flex-wrap items-end justify-between gap-4"><div><p className="text-xs font-bold uppercase tracking-[0.25em] text-neutral-500">Marketplace</p><h1 className="mt-2 text-4xl font-black tracking-tight">Sellers</h1><p className="mt-3 max-w-2xl text-neutral-500">Approve shoe sellers, see their stock, and record payouts. Approved sellers’ pairs are sold automatically when Asili’s own stock runs out. Sellers apply at <b>/seller</b>.</p></div>
+      <div className="flex gap-2"><select value={filter} onChange={(e) => setFilter(e.target.value)} className="rounded-xl border border-neutral-200 bg-white px-3 py-2.5 text-sm font-bold"><option value="">All sellers</option><option value="pending">Applications</option><option value="approved">Approved</option><option value="suspended">Suspended</option><option value="rejected">Rejected</option></select><button onClick={load} className="rounded-xl border border-neutral-200 bg-white px-4 py-2.5 text-sm font-bold">Refresh</button></div></div>
+    {notice && <div className="mb-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-semibold text-emerald-800">{notice}</div>}
+    {error && <div className="mb-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-700">{error}</div>}
+    {!sellers && <p className="rounded-2xl bg-white p-8 text-center text-sm text-neutral-500">Loading sellers…</p>}
+    <div className="space-y-3">{(sellers || []).map((seller) => <article key={seller.id} className="rounded-2xl border border-neutral-200 bg-white p-5 shadow-sm">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="text-lg font-black">{seller.business_name}</h3>{seller.is_house ? <span className="rounded-full bg-[#d4ef63] px-3 py-1 text-xs font-bold">Asili’s own stock</span> : <span className={`rounded-full px-3 py-1 text-xs font-bold capitalize ${SELLER_CHIP[seller.status]}`}>{seller.status}</span>}</div>
+          {!seller.is_house && <p className="mt-1 text-sm text-neutral-500">{seller.contact_name} · {seller.email} · {seller.phone}</p>}
+          {!seller.is_house && <p className="mt-1 text-xs text-neutral-400">Pickup: {seller.pickup_location || '—'} · Payouts to M-Pesa {seller.mpesa_number || '—'} · Applied {new Date(seller.created_at).toLocaleDateString()}</p>}
+        </div>
+        <div className="flex flex-wrap gap-4 text-right text-xs"><span><b className="block text-base">{seller.pairs_listed}</b>pairs in stock</span><span><b className="block text-base">{seller.pairs_sold}</b>sold</span><span><b className="block text-base">{seller.pairs_to_collect}</b>to collect</span>{!seller.is_house && <span><b className="block text-base">KSh {Number(seller.payout_due).toLocaleString()}</b>payout due</span>}</div>
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button onClick={() => toggle(seller)} className="rounded-lg border border-neutral-200 px-3 py-2 text-xs font-bold">{openId === seller.id ? 'Hide stock' : 'View stock'}</button>
+        {!seller.is_house && seller.status === 'pending' && <><button onClick={() => act(seller, { status: 'approved' })} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white">Approve seller</button><button onClick={() => act(seller, { status: 'rejected' }, `Reject ${seller.business_name}?`)} className="rounded-lg border border-red-200 px-3 py-2 text-xs font-bold text-red-600">Reject</button></>}
+        {!seller.is_house && seller.status === 'approved' && <button onClick={() => act(seller, { status: 'suspended' }, `Suspend ${seller.business_name}? Their stock is removed from the store and they are signed out. Pairs already sold still need collecting.`)} className="rounded-lg border border-red-200 px-3 py-2 text-xs font-bold text-red-600">Suspend</button>}
+        {!seller.is_house && ['suspended', 'rejected'].includes(seller.status) && <button onClick={() => act(seller, { status: 'approved' })} className="rounded-lg border border-neutral-200 px-3 py-2 text-xs font-bold">Re-approve</button>}
+        {!seller.is_house && Number(seller.payout_due) > 0 && <button onClick={() => payout(seller)} className="rounded-lg bg-neutral-950 px-3 py-2 text-xs font-bold text-white">Record payout</button>}
+      </div>
+      {openId === seller.id && <div className="mt-4 border-t border-neutral-100 pt-4">{!stock[seller.id] ? <p className="text-xs text-neutral-400">Loading…</p> : stock[seller.id].length === 0 ? <p className="text-xs text-neutral-400">No stock listed yet.</p> : <div className="space-y-2">{stock[seller.id].map((row) => <div key={row.product_id} className="rounded-xl bg-neutral-50 p-3 text-xs"><b className="text-sm">{row.name}</b>{row.product_status !== 'active' && <span className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 font-bold text-amber-800">{row.product_status}</span>}<p className="mt-1 text-neutral-500">{seller.is_house ? `Sells at KSh ${Number(row.price).toLocaleString()}` : `Seller price KSh ${Number(row.seller_price || 0).toLocaleString()} · Asili price KSh ${Number(row.price).toLocaleString()}`} · {row.pairs} pairs</p><p className="mt-1 text-neutral-600">{Object.entries(row.sizes).map(([size, qty]) => `${size}: ${qty}`).join(' · ')}</p></div>)}</div>}</div>}
+    </article>)}</div>
+    {sellers && sellers.length === 0 && <p className="rounded-2xl bg-white p-8 text-center text-sm text-neutral-500">No sellers in this list.</p>}
+  </section>;
+}
+
+function ZonesSection() {
+  const [zones, setZones] = useState(null);
+  const [drafts, setDrafts] = useState({});
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const blank = { name: '', description: '', fee: '', eta: '', isActive: true, sortOrder: 0 };
+  const [form, setForm] = useState(blank);
+  const load = React.useCallback(() => adminRequest('/api/admin/delivery-zones').then((data) => {
+    setZones(data.zones);
+    setDrafts(Object.fromEntries(data.zones.map((zone) => [zone.id, { name: zone.name, description: zone.description || '', fee: zone.fee, eta: zone.eta || '', isActive: zone.is_active, sortOrder: zone.sort_order }])));
+  }).catch((err) => setError(err.message)), []);
+  useEffect(() => { load(); }, [load]);
+  async function save(id) {
+    setError(''); setNotice('');
+    try { const data = await adminRequest(`/api/admin/delivery-zones/${id}`, { method: 'PUT', body: { ...drafts[id], fee: Number(drafts[id].fee), sortOrder: Number(drafts[id].sortOrder) } }); setNotice(data.message); load(); }
+    catch (err) { setError(err.message); }
+  }
+  async function create(e) {
+    e.preventDefault(); setError(''); setNotice('');
+    try { const data = await adminRequest('/api/admin/delivery-zones', { method: 'POST', body: { ...form, fee: Number(form.fee), sortOrder: Number(form.sortOrder) || Math.max(0, ...(zones || []).map((zone) => zone.sort_order)) + 1 } }); setNotice(data.message); setForm(blank); load(); }
+    catch (err) { setError(err.message); }
+  }
+  const cell = 'w-full rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm';
+  const edit = (id, key, value) => setDrafts({ ...drafts, [id]: { ...drafts[id], [key]: value } });
+  return <section>
+    <p className="text-xs font-bold uppercase tracking-[0.25em] text-neutral-500">Settings</p><h1 className="mt-2 text-4xl font-black tracking-tight">Delivery zones</h1>
+    <p className="mt-3 max-w-2xl text-neutral-500">Buyers choose one of these areas at checkout and pay its fee. The starting fees are examples — set your real prices.</p>
+    {notice && <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm font-semibold text-emerald-800">{notice}</div>}
+    {error && <div className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-700">{error}</div>}
+    <div className="mt-6 space-y-3">{(zones || []).map((zone) => { const d = drafts[zone.id] || {}; return <div key={zone.id} className="grid gap-3 rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm md:grid-cols-[1.2fr_2fr_0.8fr_1fr_0.5fr_auto_auto] md:items-end">
+      <label className="text-xs font-bold">Area<input className={cell} value={d.name} onChange={(e) => edit(zone.id, 'name', e.target.value)}/></label>
+      <label className="text-xs font-bold">Places covered<input className={cell} value={d.description} onChange={(e) => edit(zone.id, 'description', e.target.value)}/></label>
+      <label className="text-xs font-bold">Fee (KSh)<input type="number" min="0" className={cell} value={d.fee} onChange={(e) => edit(zone.id, 'fee', e.target.value)}/></label>
+      <label className="text-xs font-bold">Delivery time<input className={cell} value={d.eta} onChange={(e) => edit(zone.id, 'eta', e.target.value)}/></label>
+      <label className="text-xs font-bold">Order<input type="number" className={cell} value={d.sortOrder} onChange={(e) => edit(zone.id, 'sortOrder', e.target.value)}/></label>
+      <label className="flex items-center gap-2 pb-2 text-xs font-bold"><input type="checkbox" checked={d.isActive} onChange={(e) => edit(zone.id, 'isActive', e.target.checked)}/>Active</label>
+      <button onClick={() => save(zone.id)} className="rounded-lg bg-neutral-950 px-4 py-2 text-xs font-bold text-white">Save</button>
+    </div>; })}</div>
+    <form onSubmit={create} className="mt-8 grid gap-3 rounded-2xl border border-dashed border-neutral-300 bg-white p-4 md:grid-cols-[1.2fr_2fr_0.8fr_1fr_auto] md:items-end">
+      <label className="text-xs font-bold">New area<input required className={cell} value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="e.g. Nakuru town"/></label>
+      <label className="text-xs font-bold">Places covered<input className={cell} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })}/></label>
+      <label className="text-xs font-bold">Fee (KSh)<input required type="number" min="0" className={cell} value={form.fee} onChange={(e) => setForm({ ...form, fee: e.target.value })}/></label>
+      <label className="text-xs font-bold">Delivery time<input className={cell} value={form.eta} onChange={(e) => setForm({ ...form, eta: e.target.value })} placeholder="1–2 days"/></label>
+      <button className="rounded-lg bg-neutral-950 px-4 py-2 text-xs font-bold text-white">Add zone</button>
+    </form>
+  </section>;
+}
+
+function ChangePasswordGate({ token, name, onDone }) {
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  async function submit(e) {
+    e.preventDefault(); setError(''); setSaving(true);
+    try {
+      const res = await fetch(`${API_URL}/api/auth/change-password`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` }, body: JSON.stringify({ currentPassword, newPassword }) });
+      const data = await res.json(); if (!res.ok) throw new Error(data.message || 'Could not change password.');
+      onDone();
+    } catch (err) { setError(err.message); }
+    finally { setSaving(false); }
+  }
+  return <div className="flex min-h-screen items-center justify-center bg-neutral-950 px-5 py-10"><form onSubmit={submit} className="w-full max-w-md rounded-3xl bg-white p-8 shadow-2xl"><p className="text-xs font-bold uppercase tracking-[0.2em] text-neutral-500">Secure your account</p><h1 className="mt-3 text-3xl font-black">Welcome, {name}</h1><p className="mt-3 text-sm leading-6 text-neutral-500">Set a new password before opening your staff workspace. Use at least 12 characters.</p><label className="mt-6 block text-sm font-bold">Temporary password<input required type="password" autoComplete="current-password" value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3"/></label><label className="mt-4 block text-sm font-bold">New password<input required minLength="12" type="password" autoComplete="new-password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} className="mt-2 w-full rounded-xl border border-neutral-200 bg-neutral-50 px-4 py-3"/></label>{error && <p className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}<button disabled={saving} className="mt-6 w-full rounded-xl bg-neutral-950 px-5 py-3.5 text-sm font-bold text-white">{saving ? 'Saving…' : 'Change password and sign in again'}</button></form></div>;
 }
